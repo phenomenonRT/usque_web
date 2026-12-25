@@ -1,0 +1,332 @@
+#!/bin/sh
+# rpcd-плагин "usque": состояние и управление интерфейсом WARP для страницы LuCI.
+# Методы: info, start, stop, restart, register. JSON приходит в stdin, ответ — в stdout.
+# Закрытый ключ из config.json наружу не отдаётся: только адреса эндпоинтов и адрес в тоннеле.
+
+STATE=/var/run/usque
+BIN=/usr/bin/usque
+
+# --- вспомогательное ---------------------------------------------------------
+
+valid_iface() {
+	case "$1" in "" | *[!A-Za-z0-9_]*) return 1 ;; esac
+	[ "${#1}" -le 9 ]
+}
+
+valid_cfg() {
+	case "$1" in /*.json) ;; *) return 1 ;; esac
+	case "$1" in *..* | *[!A-Za-z0-9._/-]*) return 1 ;; esac
+	return 0
+}
+
+# строка -> JSON-строка (без кавычек вокруг).
+# Значения из безопасных символов уходят в JSON как есть, без запуска tr/sed:
+# панель опрашивает состояние каждые несколько секунд, и на слабом роутере
+# десятки лишних процессов на вызов заметны. Всё остальное — через экранирование.
+jesc() {
+	case "$1" in
+	*[!A-Za-z0-9\ ._:=/@,+-]*)
+		printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g' ;;
+	*)
+		printf '%s' "$1" ;;
+	esac
+}
+
+# многострочный текст со stdin -> одна JSON-строка с \n
+jlines() {
+	sed 's/[[:cntrl:]]//g; s/\\/\\\\/g; s/"/\\"/g' |
+		awk 'BEGIN { ORS = "" } { if (NR > 1) print "\\n"; print $0 }'
+}
+
+jbool() { [ "$1" = 1 ] && printf true || printf false; }
+
+kv() { # файл ключ -> значение
+	sed -n "s/^$2=//p" "$1" 2>/dev/null
+}
+
+cfgval() { # файл ключ
+	jsonfilter -i "$1" -e "@.$2" 2>/dev/null
+}
+
+uci_get() { # network.<iface>.<opt>
+	uci -q get "$1" 2>/dev/null
+}
+
+arg() { # ключ
+	jsonfilter -s "$INPUT" -e "@.$1" 2>/dev/null
+}
+
+alive() { # iface
+	local pid
+	[ -r "$STATE/$1.pid" ] || return 1
+	read -r pid < "$STATE/$1.pid"
+	[ -n "$pid" ] && [ -d "/proc/$pid" ]
+}
+
+reply_err() { # код [текст]
+	printf '{"ok":false,"code":"%s","output":"%s"}\n' "$1" "$(jesc "$2")"
+}
+
+# --- методы ------------------------------------------------------------------
+
+do_info() {
+	local iface cfg exists=0 running=0 up=0
+	local mode port endpoint sni profile log
+	local check check_running=0 cpid
+	local bypass bypass_saved remember state
+
+	iface="$(arg iface)"
+	cfg="$(arg config)"
+	[ -n "$cfg" ] || cfg=/etc/usque/config.json
+	valid_iface "$iface" || { reply_err BAD_IFACE; return; }
+
+	[ -r "$cfg" ] && valid_cfg "$cfg" && exists=1
+	alive "$iface" && running=1
+	[ -e "$STATE/$iface.up" ] && up=1
+
+	mode="$(kv "$STATE/$iface.cur" mode)"
+	port="$(kv "$STATE/$iface.cur" port)"
+	endpoint="$(kv "$STATE/$iface.cur" endpoint)"
+	sni="$(kv "$STATE/$iface.cur" sni)"
+	profile="$(kv "$STATE/$iface.cur" profile)"
+	log="$(tail -n 15 "$STATE/$iface.log" 2>/dev/null | jlines)"
+
+	cpid=""
+	if [ -r "$STATE/$iface.checkpid" ]; then
+		read -r cpid < "$STATE/$iface.checkpid"
+		[ -n "$cpid" ] && [ -d "/proc/$cpid" ] && check_running=1
+	fi
+	check="$(tail -n 40 "$STATE/$iface.check" 2>/dev/null | jlines)"
+
+	# С каким набором реально поднялся обход: до подключения известно только
+	# «bypass», а удачную комбинацию usque печатает в журнал сам.
+	bypass="$(awk '/Connected to MASQUE server via /{ v = $0; sub(/^.*Connected to MASQUE server via /, "", v) } END { print v }' "$STATE/$iface.log" 2>/dev/null)"
+
+	# Комбинация, запомненная для следующего запуска: её пробуют первой.
+	bypass_saved=""
+	remember="$(uci_get "network.$iface.bypass_remember")"
+	if [ -z "$remember" ] || [ "$remember" = 1 ]; then
+		case "$cfg" in
+		/*) state="$(dirname "$cfg")/$iface.bypass" ;;
+		*) state="$STATE/$iface.bypass" ;;
+		esac
+		[ -r "$state" ] && bypass_saved="$(head -n 1 "$state" 2>/dev/null)"
+	fi
+
+	printf '{"ok":true,"config_exists":%s,"running":%s,"up":%s,' \
+		"$(jbool $exists)" "$(jbool $running)" "$(jbool $up)"
+	printf '"mode":"%s","port":"%s","endpoint":"%s","sni":"%s","profile":"%s",' \
+		"$(jesc "$mode")" "$(jesc "$port")" "$(jesc "$endpoint")" "$(jesc "$sni")" "$(jesc "$profile")"
+	printf '"bypass":"%s","bypass_saved":"%s",' "$(jesc "$bypass")" "$(jesc "$bypass_saved")"
+	if [ "$exists" = 1 ]; then
+		printf '"endpoint_v4":"%s","endpoint_v6":"%s","endpoint_h2_v4":"%s","endpoint_h2_v6":"%s","ipv4":"%s","ipv6":"%s",' \
+			"$(jesc "$(cfgval "$cfg" endpoint_v4)")" "$(jesc "$(cfgval "$cfg" endpoint_v6)")" \
+			"$(jesc "$(cfgval "$cfg" endpoint_h2_v4)")" "$(jesc "$(cfgval "$cfg" endpoint_h2_v6)")" \
+			"$(jesc "$(cfgval "$cfg" ipv4)")" "$(jesc "$(cfgval "$cfg" ipv6)")"
+	fi
+	printf '"log":"%s","check_running":%s,"check":"%s"}\n' "$log" "$(jbool $check_running)" "$check"
+}
+
+do_start() {
+	local iface
+	iface="$(arg iface)"
+	valid_iface "$iface" || { reply_err BAD_IFACE; return; }
+	ifup "$iface" >/dev/null 2>&1
+	printf '{"ok":true}\n'
+}
+
+do_stop() {
+	local iface pid fam ep cpid
+	iface="$(arg iface)"
+	valid_iface "$iface" || { reply_err BAD_IFACE; return; }
+
+	ifdown "$iface" >/dev/null 2>&1
+	sleep 1
+
+	# если netifd не успел или состояние сбилось — добиваем сами
+	pid="$(cat "$STATE/$iface.pid" 2>/dev/null)"
+	if [ -n "$pid" ] && [ -d "/proc/$pid" ]; then
+		kill "$pid" 2>/dev/null
+		sleep 1
+		[ -d "/proc/$pid" ] && kill -9 "$pid" 2>/dev/null
+	fi
+	if [ -r "$STATE/$iface.routes" ]; then
+		while read -r fam ep; do
+			[ -n "$ep" ] && ip $fam route del "$ep" 2>/dev/null
+		done < "$STATE/$iface.routes"
+	fi
+	if [ -r "$STATE/$iface.checkpid" ]; then
+		cpid="$(cat "$STATE/$iface.checkpid" 2>/dev/null)"
+		[ -n "$cpid" ] && [ -d "/proc/$cpid" ] && kill "$cpid" 2>/dev/null
+	fi
+	rm -f "$STATE/$iface.up" "$STATE/$iface.cur" "$STATE/$iface.pid" \
+		"$STATE/$iface.routes" "$STATE/$iface.json" \
+		"$STATE/$iface.check" "$STATE/$iface.checkpid"
+	printf '{"ok":true}\n'
+}
+
+do_restart() {
+	local iface
+	iface="$(arg iface)"
+	valid_iface "$iface" || { reply_err BAD_IFACE; return; }
+	ifdown "$iface" >/dev/null 2>&1
+	sleep 1
+	ifup "$iface" >/dev/null 2>&1
+	printf '{"ok":true}\n'
+}
+
+# Проверка подключения без поднятия интерфейса: запускаем `usque check` в фоне,
+# вывод пишем в $STATE/<iface>.check, статус читается в do_info. Кнопка в LuCI
+# лишь запускает проверку, а результат подхватывает обычный опрос панели.
+do_check() {
+	local iface cfg profile connect_port sni ipv6 http2 bypass bypass_sni bypass_remember
+	local initial_packet_size insecure connect_timeout args endpoint endpoint_h2
+	local use_bypass p s pid pidfile bypass_state
+
+	iface="$(arg iface)"
+	valid_iface "$iface" || { reply_err BAD_IFACE; return; }
+	[ -x "$BIN" ] || { reply_err NO_BINARY; return; }
+
+	cfg="$(uci_get "network.$iface.config")"
+	[ -n "$cfg" ] || cfg=/etc/usque/config.json
+	valid_cfg "$cfg" || { reply_err BAD_CONFIG_PATH; return; }
+	[ -r "$cfg" ] || { reply_err NO_CONFIG; return; }
+
+	profile="$(uci_get "network.$iface.profile")"
+	connect_port="$(uci_get "network.$iface.connect_port")"
+	sni="$(uci_get "network.$iface.sni")"
+	ipv6="$(uci_get "network.$iface.ipv6")"
+	http2="$(uci_get "network.$iface.http2")"
+	bypass="$(uci_get "network.$iface.bypass")"
+	bypass_sni="$(uci_get "network.$iface.bypass_sni")"
+	bypass_remember="$(uci_get "network.$iface.bypass_remember")"
+	initial_packet_size="$(uci_get "network.$iface.initial_packet_size")"
+	insecure="$(uci_get "network.$iface.insecure")"
+	connect_timeout="$(uci_get "network.$iface.connect_timeout")"
+	args="$(uci_get "network.$iface.args")"
+	endpoint="$(uci_get "network.$iface.endpoint")"
+	endpoint_h2="$(uci_get "network.$iface.endpoint_h2")"
+
+	use_bypass=0
+	case "$profile" in auto) use_bypass=1 ;; esac
+	[ "$bypass" = 1 ] && use_bypass=1
+
+	# Тот же файл запомненной комбинации, что и у самого подключения: если она
+	# есть, проверка начнётся с неё (заодно видно, что она ещё рабочая).
+	bypass_state="-"
+	if [ "$bypass_remember" != 0 ]; then
+		bypass_state="$(dirname "$cfg")/$iface.bypass"
+		case "$bypass_state" in
+		/*) ;;
+		*) bypass_state="/etc/usque/$iface.bypass" ;;
+		esac
+	fi
+
+	p="${connect_port:-443}"
+	set -- -c "$cfg" check -P "$p"
+	[ "$ipv6" = 1 ] && set -- "$@" -6
+	if [ "$use_bypass" = 1 ]; then
+		set -- "$@" --bypass --bypass-state "$bypass_state"
+		[ -n "$endpoint" ] && set -- "$@" --bypass-endpoint "$endpoint"
+		[ -n "$endpoint_h2" ] && set -- "$@" --bypass-endpoint "$endpoint_h2"
+		if [ -n "$bypass_sni" ]; then
+			set -f
+			for s in $(printf '%s' "$bypass_sni" | tr ', ' '  '); do
+				[ -n "$s" ] && set -- "$@" --bypass-sni "$s"
+			done
+			set +f
+		fi
+	elif [ "$profile" = h2 ] || { [ "$profile" = manual ] && [ "$http2" = 1 ]; }; then
+		set -- "$@" --http2
+	fi
+	[ -n "$sni" ] && set -- "$@" -s "$sni"
+	[ -n "$initial_packet_size" ] && set -- "$@" -i "$initial_packet_size"
+	[ "$insecure" = 1 ] && set -- "$@" --insecure
+	[ -n "$connect_timeout" ] && set -- "$@" --connect-timeout "${connect_timeout}s"
+	if [ -n "$args" ]; then
+		set -f
+		set -- "$@" $args
+		set +f
+	fi
+
+	mkdir -p "$STATE"
+	pidfile="$STATE/$iface.checkpid"
+	if [ -f "$pidfile" ]; then
+		pid="$(cat "$pidfile" 2>/dev/null)"
+		[ -n "$pid" ] && [ -d "/proc/$pid" ] && kill "$pid" 2>/dev/null
+	fi
+	rm -f "$STATE/$iface.check"
+
+	# Полный перебор — до 64 комбинаций по 5 секунд, по несколько одновременно,
+	# поэтому 120 секунд не хватало: проверка обрывалась на середине списка.
+	if command -v timeout >/dev/null 2>&1; then
+		timeout 300 "$BIN" "$@" > "$STATE/$iface.check" 2>&1 &
+	else
+		"$BIN" "$@" > "$STATE/$iface.check" 2>&1 &
+	fi
+	echo "$!" > "$pidfile"
+	printf '{"ok":true}\n'
+}
+
+do_register() {
+	local cfg name force out rc
+
+	cfg="$(arg config)"
+	name="$(arg name)"
+	force="$(arg force)"
+	[ -n "$cfg" ] || cfg=/etc/usque/config.json
+	valid_cfg "$cfg" || { reply_err BAD_CONFIG_PATH "путь должен быть абсолютным и заканчиваться на .json"; return; }
+	case "$name" in *[!A-Za-z0-9._-]*) reply_err BAD_NAME "имя: латиница, цифры, . _ -"; return ;; esac
+	[ -x "$BIN" ] || { reply_err NO_BINARY; return; }
+
+	if [ -e "$cfg" ]; then
+		[ "$force" = 1 ] || { reply_err EXISTS "конфиг уже есть"; return; }
+		cp "$cfg" "$cfg.bak" 2>/dev/null
+	fi
+	mkdir -p "$(dirname "$cfg")"
+
+	# usque спрашивает "overwrite? (y/n)", если конфиг уже существует
+	if command -v timeout >/dev/null 2>&1; then
+		out="$(echo y | timeout 25 "$BIN" -c "$cfg" register -a ${name:+-n "$name"} 2>&1)"
+	else
+		out="$(echo y | "$BIN" -c "$cfg" register -a ${name:+-n "$name"} 2>&1)"
+	fi
+	rc=$?
+	[ -f "$cfg" ] && chmod 600 "$cfg"
+
+	if [ "$rc" = 0 ] && [ -s "$cfg" ]; then
+		printf '{"ok":true,"output":"%s"}\n' "$(printf '%s' "$out" | tail -n 8 | jlines)"
+	else
+		printf '{"ok":false,"code":"REGISTER_FAILED","output":"%s"}\n' "$(printf '%s' "$out" | tail -n 8 | jlines)"
+	fi
+}
+
+# --- точка входа rpcd --------------------------------------------------------
+
+case "$1" in
+list)
+	cat <<'EOF'
+{
+	"info": { "iface": "str", "config": "str" },
+	"start": { "iface": "str" },
+	"stop": { "iface": "str" },
+	"restart": { "iface": "str" },
+	"check": { "iface": "str" },
+	"register": { "config": "str", "name": "str", "force": 0 }
+}
+EOF
+	;;
+call)
+	INPUT="$(cat)"
+	[ -n "$INPUT" ] || INPUT='{}'
+	case "$2" in
+	info) do_info ;;
+	start) do_start ;;
+	stop) do_stop ;;
+	restart) do_restart ;;
+	check) do_check ;;
+	register) do_register ;;
+	*) reply_err UNKNOWN_METHOD ;;
+	esac
+	;;
+esac

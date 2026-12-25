@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>usque — панель управления</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: -apple-system, Segoe UI, Roboto, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.25rem; }
+  .card { border: 1px solid #8884; border-radius: 10px; padding: 1rem; margin-bottom: 1rem; }
+  label { display: block; margin: .4rem 0 .15rem; font-size: .85rem; opacity: .8; }
+  select, input[type=text] { width: 100%; padding: .4rem; box-sizing: border-box; }
+  .row { display: flex; gap: .5rem; align-items: center; margin: .3rem 0; }
+  button { padding: .5rem 1rem; border-radius: 6px; border: 1px solid #8884; cursor: pointer; font-size: .9rem; }
+  button.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
+  button.danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+  button:disabled { opacity: .5; cursor: default; }
+  #log { background: #111; color: #0f0; font: .8rem/1.3 ui-monospace, monospace; height: 220px; overflow-y: auto; padding: .6rem; border-radius: 6px; white-space: pre-wrap; }
+  .badge { display: inline-block; padding: .1rem .5rem; border-radius: 999px; font-size: .8rem; }
+  .ok { background: #16a34a33; color: #16a34a; }
+  .off { background: #8884; }
+</style>
+</head>
+<body>
+  <h1>usque — локальная панель управления</h1>
+
+  <div class="card">
+    <div class="row">
+      <strong>Статус:</strong>
+      <span id="status-badge" class="badge off">отключено</span>
+    </div>
+    <div class="row" id="not-registered-row" style="display:none">
+      <input type="text" id="device-name" placeholder="имя устройства (необязательно)">
+      <button id="btn-register" class="primary">Зарегистрировать WARP-аккаунт</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <label>Режим</label>
+    <select id="mode">
+      <option value="socks">SOCKS5 proxy (кроссплатформенно, без прав root)</option>
+      <option value="http-proxy">HTTP proxy (кроссплатформенно)</option>
+      <option value="l4-socks">L4 SOCKS5 (быстрее, только TCP)</option>
+      <option value="l4-http-proxy">L4 HTTP proxy (быстрее, только TCP)</option>
+      <option value="nativetun">Native TUN (весь трафик, нужен root/admin, Linux/Windows)</option>
+    </select>
+
+    <div class="row">
+      <div style="flex:1"><label>Адрес</label><input type="text" id="bind" value="127.0.0.1"></div>
+      <div style="flex:1"><label>Порт</label><input type="text" id="port" placeholder="1080 / 8000"></div>
+    </div>
+
+    <div class="row">
+      <label style="display:flex;align-items:center;gap:.4rem;margin:0"><input type="checkbox" id="bypass"> Обход DPI/ТСПУ (--bypass)</label>
+      <label style="display:flex;align-items:center;gap:.4rem;margin:0"><input type="checkbox" id="http2"> HTTP/2 вместо QUIC (--http2)</label>
+    </div>
+    <div class="row">
+      <div style="flex:1"><label>Свой SNI для обхода (необязательно)</label><input type="text" id="bypass-sni" placeholder="www.example.com"></div>
+    </div>
+
+    <div class="row">
+      <button id="btn-connect" class="primary">Подключиться</button>
+      <button id="btn-disconnect" class="danger" disabled>Отключиться</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <strong>Журнал</strong>
+    <div id="log"></div>
+  </div>
+
+<script src="app.js"></script>
+</body>
+</html>
